@@ -31,6 +31,7 @@ using namespace std::chrono_literals;
 // `ordered_json` keeps object members in insertion order
 using json = nlohmann::ordered_json;
 
+#define LOG_NOTICE -1    // always logged when there is a log; not echoed to stderr
 #define LOG_ERROR 0
 #define LOG_NORMAL 1
 #define LOG_VERBOSE 2
@@ -61,6 +62,18 @@ static std::string update_token;
 static bool verbose;
 static bool track_users;
 static bool got_sigterm;
+
+// Counters for the periodic summary line; reset after each summary.
+static struct summary_stats {
+    unsigned long long nconnections = 0;
+    unsigned long long nshed = 0;
+    unsigned long long npolls = 0;
+    unsigned long long nupdates = 0;
+    unsigned long long nvalidate_fail = 0;
+    unsigned peak_connections = 0;
+    unsigned peak_polls = 0;
+} sstats;
+static constexpr cot::duration summary_interval = 24h;
 using eventid_t = uint64_t;
 
 #define TIMESTAMP_FMT "%Y-%m-%d %H:%M:%S %z"
@@ -214,10 +227,12 @@ class log_msg {
     ~log_msg() {
         if (logf_) {
             std::string str = stream_.str();
-            if (logerrs && msglevel_ == LOG_ERROR) {
+            // Errors are echoed, without timestamp, to a separate error
+            // stream; with --log-stderr, the log *is* stderr.
+            if (logerrs && msglevel_ == LOG_ERROR && logerrs != logs) {
                 *logerrs << str.substr(str.find(']') + 2) << std::endl;
             }
-            if (logf_ && (msglevel_ != LOG_ERROR || logf_ != logerrs)) {
+            if (logf_ != logerrs || logerrs == logs) {
                 *logf_ << str << std::endl;
             }
         }
@@ -434,6 +449,10 @@ class Site {
     void add_poller() {
         ++npoll_;
         ++npollers_;
+        last_poll_at_ = drecent();
+    }
+    double last_poll_at() const {
+        return last_poll_at_;
     }
     void resolve_poller(bool blocked) {
         --npollers_;
@@ -455,6 +474,7 @@ class Site {
     double created_at_;
     double eventid_at_ = 0.0;
     double validate_at_ = 0.0;
+    double last_poll_at_ = 0.0;
     bool validating_ = false;
     int validate_fail_ = 0;
     std::vector<cot::event> validate_waiters_;
@@ -558,6 +578,7 @@ bool Site::update(const json& j, source_type source, eventid_t prev_eventid) {
         || !jeventid) {
         ++nupfail_[source];
         if (source == source_validate) {
+            ++sstats.nvalidate_fail;
             if (validate_fail_ == 0) {
                 log_msg() << "! " << url_ << " validation failed";
             }
@@ -578,6 +599,7 @@ bool Site::update(const json& j, source_type source, eventid_t prev_eventid) {
         status_ = json_string(member(j, "tracker_status"));
         eventid_at_ = drecent();
         ++nupdate_[source];
+        ++sstats.nupdates;
         trigger_all(status_change_);
         log_msg() << "* " << url_ << " #" << eventid_;
     }
@@ -858,6 +880,8 @@ Connection::Connection(cot::fd cfd, bool allow_status)
     assert(!all[fdnum_]);
     all[fdnum_] = this;
     ++nconnections;
+    ++sstats.nconnections;
+    sstats.peak_connections = std::max(sstats.peak_connections, nconnections);
     registered_ = true;
 }
 
@@ -1003,6 +1027,8 @@ cot::task<> Connection::poll_handler(double timeout) {
     }
     site.add_poller();
     ++npolls;
+    ++sstats.npolls;
+    sstats.peak_polls = std::max(sstats.peak_polls, npolls);
 
     while (cfd_
            && cot::steady_now() < deadline
@@ -1272,6 +1298,7 @@ cot::task<> listener(cot::fd sfd, bool allow_status) {
         if (cfd) {
             Connection* c = Connection::add(std::move(cfd), allow_status);
             if (nconnections > connection_limit) {
+                ++sstats.nshed;
                 Connection::clear_one(c);
             }
         }
@@ -1342,7 +1369,58 @@ cot::task<> directory_watcher(const char* update_directory, directory_watch dw) 
 }
 #endif
 
-// On SIGTERM, cancel everything; main() then exits with status 1. (The wait
+static double start_at;
+
+static std::string format_uptime(double secs) {
+    long m = std::lround(secs / 60);
+    if (m >= 1440) {
+        return std::format("{}d {}h", m / 1440, (m % 1440) / 60);
+    } else {
+        return std::format("{}h {}m", m / 60, m % 60);
+    }
+}
+
+// Log one line summarizing activity since the previous summary, then reset
+// the counters. The log is not rotated, so keep this to one line a day.
+static void log_summary() {
+    double now = drecent();
+    double since = now - std::chrono::duration<double>(summary_interval).count();
+    size_t nactive = 0;
+    for (auto& [url, site] : sites) {
+        if (site.last_poll_at() >= since) {
+            ++nactive;
+        }
+    }
+    struct rusage ru;
+    double maxrss_mib = 0;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#if __APPLE__
+        maxrss_mib = ru.ru_maxrss / 1048576.0;   // bytes
+#else
+        maxrss_mib = ru.ru_maxrss / 1024.0;      // KiB
+#endif
+    }
+    log_msg(LOG_NOTICE) << std::format(
+        "summary: up {}, {} connections (peak {}, {} opened, {} shed), "
+        "{} polls (peak {} waiting), {}/{} sites polled, {} updates, "
+        "{} validation failures, max RSS {:.1f} MiB",
+        format_uptime(now - start_at), nconnections,
+        sstats.peak_connections, sstats.nconnections, sstats.nshed,
+        sstats.npolls, sstats.peak_polls, nactive, sites.size(),
+        sstats.nupdates, sstats.nvalidate_fail, maxrss_mib);
+    sstats = summary_stats();
+    sstats.peak_connections = nconnections;
+    sstats.peak_polls = npolls;
+}
+
+cot::task<> summary_loop() {
+    while (true) {
+        co_await cot::after(summary_interval);
+        log_summary();
+    }
+}
+
+// On SIGTERM, cancel everything; main() then exits cleanly (status 0). (The wait
 // is weak: the listeners, not this, keep the server running.)
 cot::task<> catch_sigterm() {
     co_await cot::at_signal_weak(SIGTERM);
@@ -1664,12 +1742,15 @@ int main(int argc, char** argv) {
         // The child gets a fresh driver: a kqueue doesn't survive fork().
         cot::reset();
     }
-    log_msg() << "hotcrp-comet started, pid " << pid;
+    start_at = drecent();
+    log_msg(LOG_NOTICE) << "hotcrp-comet started, pid " << pid
+                        << ", " << connection_limit << " connection limit";
     for (auto m : startup_fds) {
         log_msg(LOG_DEBUG) << m;
     }
 
     catch_sigterm().detach();
+    summary_loop().detach();
     for (auto& f : serverfds) {
         listener(std::move(f), status_port == 0).detach();
     }
@@ -1685,5 +1766,9 @@ int main(int argc, char** argv) {
 #endif
 
     cot::loop();
-    exit(got_sigterm ? 1 : 0);
+    if (got_sigterm) {
+        log_summary();
+        log_msg(LOG_NOTICE) << "hotcrp-comet exiting on SIGTERM";
+    }
+    exit(0);
 }

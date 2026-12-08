@@ -439,7 +439,7 @@ def test_sigterm_pidfile(env):
     with open(pidfile) as f:
         assert int(f.read()) == c.proc.pid
     c.proc.send_signal(signal.SIGTERM)
-    assert c.proc.wait(5) == 1
+    assert c.proc.wait(5) == 0
     with open(pidfile) as f:
         assert f.read() == "0\n"
 
